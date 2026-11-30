@@ -7,3 +7,8 @@ data/
 outputs/
 .no-mimic/
 .DS_Store
+*.zip
+index.html
+robots.txt
+SHA256SUMS.txt
+Untitled-1
