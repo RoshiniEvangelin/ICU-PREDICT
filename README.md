@@ -10,9 +10,23 @@
 |---|---|
 | **Data** | MIMIC-IV v2.x/v3.x (raw `hosp/` + `icu/` tables), or the open 100-patient MIMIC-IV demo |
 | **Task** | P(deterioration in the next 6 h) for currently-stable patients, plus vitals forecast at +1 … +6 h |
-| **Models** | Logistic regression, XGBoost, LightGBM (selected), GRU sequence benchmark; quantile LightGBM forecasts with conformal ranges |
+| **Models** | Logistic regression, LightGBM, **XGBoost (selected on full MIMIC-IV)**, GRU sequence benchmark (demo only); quantile LightGBM forecasts with conformal ranges |
 | **Baseline** | NEWS2, the bedside early-warning score |
 | **Serving** | FastAPI + a central-station web UI, PDF/CSV reports, Docker |
+| **Headline** | Full MIMIC-IV, 8,916 unseen ICU stays: **AUROC 0.824 vs 0.586 for NEWS2**; at NEWS2's alarm load, catches **86% vs 55%** of deterioration episodes |
+
+### Reproduce in 5 minutes (no credentials needed)
+
+```bash
+git clone https://github.com/RoshiniEvangelin/ICU-PREDICT.git && cd ICU-PREDICT
+python3 -m venv .venv && source .venv/bin/activate      # Windows: .\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+python run_pipeline.py --demo                           # builds data + trains all models (~2-5 min)
+python -m pytest -m "not slow"                          # label, leakage and alarm-budget tests
+python -m uvicorn app.api:app --port 8000               # open http://127.0.0.1:8000
+```
+
+`--demo` uses synthetic patients in the MIMIC-IV layout, because MIMIC-IV itself cannot be redistributed. The full-data results below come from the same code run with `--mimic-dir` (see [Full MIMIC-IV](#full-mimic-iv)). On macOS, if XGBoost/LightGBM fail to import, run `brew install libomp`.
 
 ---
 
@@ -50,6 +64,28 @@
 
 ## Results
 
+### Full MIMIC-IV (final results)
+
+**Cohort:** 90,467 adult ICU stays from 63,487 patients (first 7 days, stays ≥ 12 h) → 1.67 M hourly prediction points, 93 features, 6.6% positive.
+**Split by patient:** train 1,175,478 rows · validation 249,109 · **test 243,865 rows (8,916 stays), used once at the end.**
+**Model selection:** validation AUPRC (XGBoost 0.289, LightGBM 0.244, logistic regression 0.244). Alert thresholds set on validation to ≈ 1.5 alarms per patient-day.
+
+| Model | AUROC | AUPRC | Recall | PPV | Brier | Alarms / patient-day | Episodes caught | Median lead |
+|---|---|---|---|---|---|---|---|---|
+| **XGBoost (selected)** | **0.824** (95% CI 0.818–0.832) | **0.302** (0.290–0.314) | 31.7% | **33.8%** | **0.053** | 1.48 | 53.4% (2,288 / 4,286) | 4 h |
+| LightGBM | 0.801 | 0.259 | 24.9% | 31.5% | 0.055 | 1.25 | 43.4% | 4 h |
+| Logistic regression | 0.791 | 0.254 | 27.3% | 29.8% | 0.055 | 1.44 | 43.9% | 4 h |
+| NEWS2 (bedside score, threshold 5) | 0.586 | 0.092 | 37.3% | 10.2% | 0.076 | 5.79 | 55.0% | 5 h |
+
+- **Same catches, ~4× fewer alarms:** XGBoost catches about the same share of episodes as NEWS2 (53% vs 55%) with 1.5 instead of 5.8 alarms per patient-day; 1 in 3 of its alarms is real vs 1 in 10.
+- **Same alarms, more catches:** sweeping the threshold on the saved test predictions, at NEWS2's load of 5.8 alarms/day XGBoost catches **86%** of episodes vs 55% for NEWS2.
+- **Calibration:** ECE 0.003. **Top drivers (SHAP):** lowest MAP in the last 6 h, neuro ICU, hours in ICU, mean MAP, respiratory rate, age.
+- **Subgroups** (`scripts/subgroup_analysis.py`): AUROC 0.80–0.85 across age bands, sex and admission type; recall is lower in patients under 50 (20%) than 80+ (39%).
+- **Vital forecasts:** heart rate MAE 5.1 bpm at +1 h → 7.7 at +6 h; every vital beats a "no change" baseline by 7–19%; 80% ranges cover ≈ 80%.
+- NEWS2 here omits the supplemental-oxygen term, so the real bedside score may do somewhat better.
+
+All of these files are written by the pipeline to `outputs/reports/` (`metrics.json`, `model_comparison.csv`, `subgroup_analysis.csv`, `forecast_metrics.csv`, `test_predictions.parquet`).
+
 ### Real MIMIC-IV Clinical Database Demo (100 patients)
 
 83 eligible ICU stays → 2,277 prediction points, 6.4% positive. 5-fold patient-grouped CV, 3 repeats:
@@ -62,7 +98,7 @@
 | Logistic regression | 0.661 (0.633–0.675) | 0.143 (0.128–0.162) |
 | NEWS2 (bedside score) | 0.644 | 0.129 |
 
-**Reading this:** on 83 stays, gradient-boosted trees beat both NEWS2 and the GRU on precision; the GRU ranks risk about as well as the trees but needs more data to pay off. The gaps are small at this size. The full MIMIC-IV (~70,000 ICU stays) is where the comparison becomes meaningful, and the pipeline runs on it unchanged.
+**Reading this:** on 83 stays, gradient-boosted trees beat both NEWS2 and the GRU on precision; the GRU ranks risk about as well as the trees but needs more data to pay off. The gaps are small at this size. On the full dataset (above) the gaps become large and XGBoost is the clear winner; the GRU was not run on full MIMIC-IV.
 
 Vital forecasts (held-out patients, mean absolute error): heart rate 5.0 bpm at +1 h → 8.7 at +6 h; MAP 6.8 → 8.4 mmHg; SpO2 1.3 → 1.7%. On this small dataset they lean toward "drifting back to normal", so sudden crashes can fall outside the range; the separate risk score is what catches those.
 
@@ -75,6 +111,8 @@ Vital forecasts (held-out patients, mean absolute error): heart rate 5.0 bpm at 
 ## Quick start
 
 Python 3.10+.
+
+> Run the pipeline **before** starting the app. Without trained models the UI loads but `/api/config` returns 503 ("Processed data not found").
 
 **macOS / Linux**
 
@@ -214,4 +252,4 @@ python -m pytest -m "not slow"    # fast unit tests only
 
 Screenshots use the MIMIC-IV Clinical Database Demo v2.2 (Johnson et al., PhysioNet, ODbL license). ICU-PREDICT is an educational research prototype. It is not a medical device and must not be used to diagnose, monitor or treat patients.
 
-Built by Roshini Evangelin Tamanamu ([@RoshiniEvangelin](https://github.com/RoshiniEvangelin)).
+Built by **Roshini Evangelin Tamanamu** ([@RoshiniEvangelin](https://github.com/RoshiniEvangelin)) and **Sahithi Pavuluri** as the final project for Intro to AI, Purdue University Northwest, Fall 2026.
